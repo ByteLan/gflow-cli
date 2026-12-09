@@ -911,6 +911,127 @@ async def test_apply_main_edit_settings_selects_x4_count(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+async def test_apply_main_edit_settings_skips_absent_model_picker_when_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clip = tmp_path / "in.mp4"
+    clip.write_bytes(_MP4_BYTES)
+    composer_mock = MagicMock()
+    pane = MagicMock()
+    pane.locator.return_value.filter.return_value.count = AsyncMock(return_value=0)
+    composer_mock._open_pane = AsyncMock(return_value=pane)
+    composer_mock._select = AsyncMock()
+    composer_mock._select_model = AsyncMock()
+    composer_mock._close_pane = AsyncMock()
+    select_res = AsyncMock()
+    monkeypatch.setattr(edit_mod, "_select_resolution", select_res)
+    monkeypatch.setattr(edit_mod, "_stable_quote", AsyncMock(return_value=216))
+    page_arg = _Page()
+    req = EditVideoRequest(
+        prompt="glow",
+        source_video=clip,
+        aspect=Aspect.PORTRAIT,
+        resolution="720p",
+        count=4,
+    )
+    quoted = await edit_mod._apply_main_edit_settings(
+        composer_mock,
+        page_arg,  # type: ignore[arg-type]
+        req,
+        quote=True,
+        allow_missing_model_picker=True,
+    )
+    assert quoted == 216
+    composer_mock._select_model.assert_not_awaited()
+    composer_mock._select.assert_any_await(page_arg, pane, axis="mode", lig="videocam")
+    composer_mock._select.assert_any_await(
+        page_arg, pane, axis="submode", lig=edit_mod.INGREDIENTS_LIGATURE
+    )
+    composer_mock._select.assert_any_await(
+        page_arg, pane, axis="aspect", lig=edit_mod.ASPECT_LIGATURE[Aspect.PORTRAIT]
+    )
+    composer_mock._select.assert_any_await(page_arg, pane, axis="count", text="x4")
+    select_res.assert_awaited_once_with(page_arg, pane, "720p")
+
+
+@pytest.mark.asyncio
+async def test_apply_main_edit_settings_still_selects_present_model_picker_when_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clip = tmp_path / "in.mp4"
+    clip.write_bytes(_MP4_BYTES)
+    composer_mock = MagicMock()
+    pane = MagicMock()
+    pane.locator.return_value.filter.return_value.count = AsyncMock(return_value=1)
+    composer_mock._open_pane = AsyncMock(return_value=pane)
+    composer_mock._select = AsyncMock()
+    composer_mock._select_model = AsyncMock()
+    composer_mock._close_pane = AsyncMock()
+    monkeypatch.setattr(edit_mod, "_select_resolution", AsyncMock())
+    monkeypatch.setattr(edit_mod, "_stable_quote", AsyncMock(return_value=216))
+    page_arg = _Page()
+    req = EditVideoRequest(
+        prompt="glow",
+        source_video=clip,
+        aspect=Aspect.PORTRAIT,
+        resolution="720p",
+        count=4,
+    )
+    quoted = await edit_mod._apply_main_edit_settings(
+        composer_mock,
+        page_arg,  # type: ignore[arg-type]
+        req,
+        quote=True,
+        allow_missing_model_picker=True,
+    )
+    assert quoted == 216
+    composer_mock._select_model.assert_awaited_once_with(page_arg, pane, req.model)
+
+
+@pytest.mark.asyncio
+async def test_apply_main_edit_settings_requires_model_picker_pre_attach(tmp_path: Path) -> None:
+    clip = tmp_path / "in.mp4"
+    clip.write_bytes(_MP4_BYTES)
+    composer_mock = MagicMock()
+    pane = MagicMock()
+    pane.locator.return_value.filter.return_value.count = AsyncMock(return_value=0)
+    composer_mock._open_pane = AsyncMock(return_value=pane)
+    composer_mock._select = AsyncMock()
+    composer_mock._select_model = AsyncMock()
+    composer_mock._close_pane = AsyncMock()
+    page_arg = _Page()
+    req = EditVideoRequest(prompt="glow", source_video=clip, count=4)
+    quoted = await edit_mod._apply_main_edit_settings(
+        composer_mock,
+        page_arg,  # type: ignore[arg-type]
+        req,
+        quote=False,
+    )
+    assert quoted is None
+    composer_mock._select_model.assert_awaited_once_with(page_arg, pane, req.model)
+
+
+@pytest.mark.asyncio
+async def test_prepare_local_edit_allows_missing_model_picker_only_after_attach(
+    files: dict[str, Path], composer: MagicMock
+) -> None:
+    await _run(
+        EditVideoRequest(
+            prompt="glow",
+            source_video=files["clip"],
+            reference_images=(files["ref"],),
+            max_credits=12,
+        )
+    )
+    calls = edit_mod._apply_main_edit_settings.await_args_list  # type: ignore[attr-defined]
+    assert len(calls) == 2
+    assert calls[0].kwargs["quote"] is False
+    assert calls[0].kwargs.get("allow_missing_model_picker", False) is False
+    assert calls[1].kwargs["quote"] is True
+    assert calls[1].kwargs["allow_missing_model_picker"] is True
+
+
+@pytest.mark.asyncio
 async def test_local_edit_with_count_partial_failure_returns_four_variants(
     files: dict[str, Path], composer: MagicMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
