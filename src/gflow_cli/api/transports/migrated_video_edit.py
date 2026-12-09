@@ -34,6 +34,7 @@ from gflow_cli.api.transports._mc_common import (
     ASPECT_LIGATURE,
     COMPOSER,
     COMPOSER_CHIP_SELECTORS,
+    IMAGE_ASPECT_MENU_TRIGGER,
     IMAGE_STATUS_SUBMIT_RPC,
     IMAGE_SUBMIT_RPC,
     INGREDIENTS_LIGATURE,
@@ -45,6 +46,7 @@ from gflow_cli.api.transports._mc_common import (
     SUBMIT_RPCS,
     VIDEO_MODEL_MENU_MATCHERS,
     SubmitWatch,
+    _ligature,
     _select_resolution,
 )
 from gflow_cli.api.transports._mc_multi_submit import finish_video_results
@@ -667,15 +669,34 @@ async def _read_label(page: Page, selector: str) -> int | None:
         return None
 
 
+async def _has_model_picker(page: Page, pane: Any) -> bool:
+    """Whether *pane* renders a model picker button (visible or hidden)."""
+    button = pane.locator(f"button:not({IMAGE_ASPECT_MENU_TRIGGER})").filter(
+        has=_ligature(page, "arrow_drop_down")
+    )
+    return bool(await button.count())
+
+
 async def _apply_main_edit_settings(
-    composer: MigratedComposer, page: Page, request: EditVideoRequest, *, quote: bool
+    composer: MigratedComposer,
+    page: Page,
+    request: EditVideoRequest,
+    *,
+    quote: bool,
+    allow_missing_model_picker: bool = False,
 ) -> int | None:
     """Apply Main Composer video Ingredients settings; with *quote*, read the settled quote."""
     pane = await composer._open_pane(page)
     try:
         await composer._select(page, pane, axis="mode", lig="videocam")
         await composer._select(page, pane, axis="submode", lig=INGREDIENTS_LIGATURE)
-        await composer._select_model(page, pane, request.model)
+        if not allow_missing_model_picker or await _has_model_picker(page, pane):
+            await composer._select_model(page, pane, request.model)
+        else:
+            log.info(
+                "migrated_video_edit.post_attach_model_picker_absent",
+                requested=request.model.value,
+            )
         if request.aspect is not None:
             await composer._select(page, pane, axis="aspect", lig=ASPECT_LIGATURE[request.aspect])
         if request.resolution is not None:
@@ -835,7 +856,11 @@ async def _prepare_local_edit(
     await _require_prompt(page, MAIN_COMPOSER_SELECTOR, request.prompt)
     # Flow locks the duration to the attached clip: price the request as it will be sent.
     quoted = await _apply_main_edit_settings(
-        composer, page, request, quote=request.max_credits is not None
+        composer,
+        page,
+        request,
+        quote=request.max_credits is not None,
+        allow_missing_model_picker=True,
     )
     quoted = enforce_credit_cap(quoted=quoted, max_credits=request.max_credits, route=_CAP_ROUTE)
     await _require_chips(page, selector=VIDEO_CHIP_SELECTOR, count=1, what="source video")
