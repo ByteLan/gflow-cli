@@ -657,7 +657,8 @@ class FakePage:
         self._handlers[event].append(handler)
 
     def remove_listener(self, event: str, handler: Any) -> None:
-        self._handlers[event] = [h for h in self._handlers[event] if h is not handler]
+        # By equality, as Playwright does: a bound method is a new object on every access.
+        self._handlers[event] = [h for h in self._handlers[event] if h != handler]
 
     async def route(self, _url: Any, _handler: Any) -> None:
         # Route guards (#913 image, #1178 video) are installed here; this double fires
@@ -4466,6 +4467,86 @@ async def test_a_drift_after_the_submit_click_still_reports_maybe_charged() -> N
     assert info.value.charged == "maybe"
 
 
+@pytest.mark.parametrize("stray_submit", [False, True], ids=["no_submit", "stray_submit"])
+async def test_untyped_timeout_inside_run_images_presubmit_marks_charged_1968(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stray_submit: bool,
+) -> None:
+    """#1968 repro: Playwright TimeoutError inside SubmitWatch + nothing_submitted(sent=watch)."""
+    import json as json_mod
+
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+    from gflow_cli._cli_helpers import run_with_handlers
+    from gflow_cli.api.image import GenerateImageRequest
+    from gflow_cli.api.transports._mc_settings_pane import SettingsPaneMixin
+    from gflow_cli.api.transports.migrated_composer import run_images
+    from gflow_cli.errors import is_marked_uncharged
+    from gflow_cli.mcp import openai_errors, tools
+    from gflow_cli.worker.daemon import _error_payload_for  # pyright: ignore[reportPrivateUsage]
+
+    page = _image_page()
+
+    async def _timeout_select_model(self: Any, target_page: Any, _pane: Any, _model: Any) -> None:
+        if stray_submit:
+            target_page._fire_request(_batch_url("ogiZ0b"))
+            await asyncio.sleep(0)
+        raise PlaywrightTimeoutError("Locator.click: Timeout 4000ms exceeded")
+
+    monkeypatch.setattr(SettingsPaneMixin, "_select_image_model", _timeout_select_model)
+
+    with pytest.raises(PlaywrightTimeoutError) as info:
+        await run_images(page, GenerateImageRequest(prompt="a blue cup"), project_id="p1")
+
+    exc = info.value
+    expected_charged = "maybe" if stray_submit else "no"
+    assert is_marked_uncharged(exc) is (not stray_submit)
+
+    # CLI --json boundary (run in a worker thread so asyncio.run inside run_with_handlers
+    # does not collide with pytest-asyncio's active loop).
+    import structlog.testing
+
+    def _run_cli_boundary() -> int | str | None:
+        async def _reraise() -> None:
+            raise exc
+
+        try:
+            run_with_handlers(_reraise, cli_command="image t2i", as_json=True)
+        except SystemExit as exit_exc:
+            return exit_exc.code
+        return None
+
+    capsys.readouterr()
+    with structlog.testing.capture_logs():
+        exit_code = await asyncio.to_thread(_run_cli_boundary)
+    assert exit_code == 1
+    cli_err = json_mod.loads(capsys.readouterr().out)["error"]
+    assert cli_err["class"] == "UnexpectedError"
+    assert cli_err["charged"] == expected_charged
+    assert cli_err["next_action"] == "none"
+    assert cli_err["retryable"] is False
+
+    # MCP boundary
+    mcp_err = tools._masked_unexpected_dict(exc)  # pyright: ignore[reportPrivateUsage]
+    assert mcp_err["charged"] == expected_charged
+    assert mcp_err["next_action"] == "none"
+    assert mcp_err["retryable"] is False
+
+    # Worker boundary
+    worker_err = _error_payload_for(exc)
+    assert worker_err["charged"] == expected_charged
+    assert worker_err["next_action"] == "none"
+    assert worker_err["retryable"] is False
+
+    # OpenAI HTTP boundary
+    resp = openai_errors.tool_failure({"status": "error", "task_id": "t-1968", "error": mcp_err})
+    http_err = json_mod.loads(bytes(resp.body))["error"]
+    assert http_err["charged"] == expected_charged
+    assert http_err["next_action"] == "none"
+    assert http_err["retryable"] is False
+
+
 async def test_run_images_refuses_when_a_reference_uploaded_but_never_bound(
     tmp_path: Path,
 ) -> None:
@@ -7071,6 +7152,161 @@ async def test_a_successful_image_upload_logs_http_200(tmp_path: Path) -> None:
     event = next(e for e in logs if e["event"] == "migrated.frame_uploaded")
     assert event["media_id"] == media_id
     assert event["status"] == 200
+
+
+@pytest.mark.parametrize("stray", [None, "composing", "at_gate"])
+async def test_a_stray_submit_from_composition_is_remembered_at_the_image_gate_1968(
+    monkeypatch: pytest.MonkeyPatch, stray: str | None
+) -> None:
+    """The submit gate claims ``no`` again; a submit that already left must overrule it."""
+    from gflow_cli.api.image import GenerateImageRequest
+    from gflow_cli.api.transports.migrated_composer import MigratedComposer, run_images
+    from gflow_cli.errors import is_marked_uncharged
+
+    page = _image_page()
+    send_prompt = MigratedComposer.send_prompt
+
+    async def _prompt_then_stray(self: Any, target: Any, *args: Any, **kwargs: Any) -> None:
+        await send_prompt(self, target, *args, **kwargs)
+        if stray == "composing":
+            target._fire_request(_batch_url("ogiZ0b"))
+            await asyncio.sleep(0)
+
+    async def _gate_times_out(*_args: Any) -> None:
+        if stray == "at_gate":  # typed late: it leaves while the gate is being proven
+            page._fire_request(_batch_url("ogiZ0b"))
+            await asyncio.sleep(0)
+        raise RealPlaywrightTimeoutError("Locator.is_enabled: Timeout 4000ms exceeded")
+
+    monkeypatch.setattr(MigratedComposer, "send_prompt", _prompt_then_stray)
+    monkeypatch.setattr(MigratedComposer, "_verify_submit_target", _gate_times_out)
+
+    with pytest.raises(RealPlaywrightTimeoutError) as info:
+        await run_images(page, GenerateImageRequest(prompt="a blue cup"), project_id="p1")
+
+    assert is_marked_uncharged(info.value) is (stray is None)
+
+
+@pytest.mark.parametrize("stray", [None, "composing", "at_gate", "after_click"])
+async def test_a_stray_submit_from_composition_overrules_a_video_no_1968(
+    monkeypatch: pytest.MonkeyPatch, stray: str | None
+) -> None:
+    """The video twin, on a typed error whose class would say ``retry``."""
+    from unittest.mock import MagicMock
+
+    from gflow_cli.errors import FlowAppError
+
+    page = FakePage()
+
+    async def _leave(at: str) -> None:
+        if stray == at:
+            page._fire_request(_batch_url("ogiZ0b"))
+            await asyncio.sleep(0)
+
+    async def _observe(*_args: Any, before_click: Any, **_kwargs: Any) -> Any:
+        await _leave("at_gate")
+        before_click()
+        await _leave("after_click")  # gflow's own submit
+        raise FlowAppError("the submit button went away", charged="no")
+
+    async def _send_prompt(*_args: Any, **_kwargs: Any) -> None:
+        await _leave("composing")
+
+    composer = MagicMock()
+    composer.apply_video_settings = AsyncMock(return_value=None)
+    composer.send_prompt = _send_prompt
+    composer.submit_and_observe = _observe
+    monkeypatch.setattr(
+        migrated_composer,
+        "_prepare_video_composer",
+        AsyncMock(return_value=(PROJ, composer, "classic")),
+    )
+
+    with pytest.raises(FlowAppError) as info:
+        await migrated_composer.run_video(
+            page,
+            GenerateVideoRequest(prompt="a crane"),
+            project_id=PROJ,
+            save=AsyncMock(),
+            poll_timeout_s=2.0,
+            download=True,
+            on_started=None,
+        )
+
+    stray_left = stray in ("composing", "at_gate")
+    expected = ("maybe", "reconcile") if stray_left else ("no", "retry")
+    assert (info.value.charged, info.value.resolved_next_action()) == expected
+
+
+async def test_gflows_own_image_submit_is_not_counted_as_a_stray_1968(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gflow_cli.api.image import GenerateImageRequest
+    from gflow_cli.api.transports.migrated_composer import MigratedComposer, run_images
+    from gflow_cli.errors import FlowAppError
+
+    page = _image_page()
+
+    async def _nothing(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _click(*_args: Any, **_kwargs: Any) -> None:
+        page._fire_request(_batch_url("ogiZ0b"))
+        await asyncio.sleep(0)
+        raise FlowAppError("the submit button went away", charged="no")
+
+    monkeypatch.setattr(MigratedComposer, "_pre_submit_gate", _nothing)
+    monkeypatch.setattr(MigratedComposer, "_await_submit_enabled", _nothing)
+    monkeypatch.setattr(MigratedComposer, "_click", _click)
+
+    with pytest.raises(FlowAppError) as info:
+        await run_images(page, GenerateImageRequest(prompt="a blue cup"), project_id="p1")
+
+    assert info.value.charged == "no"
+
+
+@pytest.mark.parametrize("observer", ["images", "video"])
+async def test_the_stray_watch_stops_right_before_the_click_1968(
+    monkeypatch: pytest.MonkeyPatch, observer: str
+) -> None:
+    """Gflow's own submit must not count as a stray, so the watch closes before the click."""
+    from gflow_cli.api.image import GenerateImageRequest
+    from gflow_cli.api.transports.migrated_composer import MigratedComposer
+
+    order: list[str] = []
+
+    async def _enabled(*_args: Any, **_kwargs: Any) -> None:
+        order.append("enabled")
+
+    async def _click(*_args: Any, **_kwargs: Any) -> None:
+        order.append("click")
+        raise RuntimeError("stop here")
+
+    async def _gate(*_args: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(MigratedComposer, "_await_submit_enabled", _enabled)
+    monkeypatch.setattr(MigratedComposer, "_click", _click)
+    monkeypatch.setattr(MigratedComposer, "_pre_submit_gate", _gate)
+    composer, page = MigratedComposer(), _image_page()
+
+    with pytest.raises(RuntimeError, match="stop here"):
+        if observer == "images":
+            await composer.submit_images_and_observe(
+                page,
+                GenerateImageRequest(prompt="a blue cup"),
+                before_click=lambda: order.append("before_click"),
+            )
+        else:
+            await composer.submit_and_observe(
+                page,
+                poll_timeout_s=1.0,
+                on_started=None,
+                project_id=PROJ,
+                before_click=lambda: order.append("before_click"),
+            )
+
+    assert order == ["enabled", "before_click", "click"]
 
 
 def _batched_i2v_submit(second: str) -> str:
