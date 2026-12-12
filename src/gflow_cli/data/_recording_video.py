@@ -88,6 +88,23 @@ def _is_in_place_edit(request: object, flow_media_id: str) -> bool:
     return isinstance(request, EditVideoRequest) and request.source_media_id == flow_media_id
 
 
+def _mark_completed_download_assets(
+    repo: DataRepository, profile_name: str, exc: BaseException
+) -> None:
+    if not isinstance(exc, MediaDownloadError):
+        return
+    completed_ids: list[str] = [
+        str(mid) for mid in (getattr(exc, "completed_media_ids", None) or ()) if mid
+    ]
+    if exc.media_id and exc.media_id not in completed_ids:
+        completed_ids.append(exc.media_id)
+    for media_id in completed_ids:
+        # #896 / #1948: Flow said DONE and billed; only the transfer failed. Without this the asset
+        # reads "pending" forever and nothing distinguishes it from a failed generation. Same
+        # vocabulary record_completed_video writes. Runs after the operation write.
+        repo.update_asset_status(profile_name, media_id, "MEDIA_GENERATION_STATUS_SUCCESSFUL")
+
+
 class VideoRecordingMixin(RecorderCore):
     """Records scenes, extends, videos and failures."""
 
@@ -645,7 +662,17 @@ class VideoRecordingMixin(RecorderCore):
         asset_id: str,
     ) -> None:
         """Update the STARTED operation to terminal SUCCEEDED/FAILED, or insert fallback."""
-        terminal = self._resolve_video_terminal_outcome(result.status)
+        if result.download_error is None and not result.status.is_terminal:
+            return
+        terminal = (
+            (
+                OperationStatus.FAILED,
+                "media-download",
+                redact_error_detail(result.download_error, mode=self.prompt_mode),
+            )
+            if result.download_error is not None
+            else self._resolve_video_terminal_outcome(result.status)
+        )
         completed_at = _now_utc_iso()
         mode_value, _, _, _ = _video_req_fields(request)
         op = repo.get_operation_for_output_asset(
@@ -773,14 +800,7 @@ class VideoRecordingMixin(RecorderCore):
                 # Already terminal — do not duplicate. An in-place edit's FAILED row may be
                 # an earlier edit of the same clip, so this run's failure is still written.
                 recorded = True
-        if isinstance(exc, MediaDownloadError) and exc.media_id:
-            # #896: Flow said DONE and billed; only the transfer failed. Without this the
-            # asset reads "pending" forever and nothing distinguishes it from a failed
-            # generation. Same vocabulary record_completed_video writes. Runs after the
-            # operation write, which matters more if a busy store fails one of the two.
-            repo.update_asset_status(
-                profile_name, exc.media_id, "MEDIA_GENERATION_STATUS_SUCCESSFUL"
-            )
+        _mark_completed_download_assets(repo, profile_name, exc)
         if recorded:
             return
 

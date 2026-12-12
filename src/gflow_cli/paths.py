@@ -502,8 +502,93 @@ def numbered_path(path: Path, number: int) -> Path:
     return path.parent / f"{path.stem}_{number}{path.suffix}"
 
 
-def relocate_video(item: Any, target: Path) -> Any:
+def _check_output_ancestors(parent: Path) -> None:
+    for ancestor in (parent, *parent.parents):
+        if ancestor.is_symlink() and not ancestor.exists():
+            from gflow_cli.errors import ConfigurationError  # noqa: PLC0415
+
+            raise ConfigurationError(
+                detail=f"Output parent '{ancestor}' is a broken symlink.",
+                next_action="fix_input",
+            )
+        if ancestor.exists():
+            if not ancestor.is_dir():
+                from gflow_cli.errors import ConfigurationError  # noqa: PLC0415
+
+                raise ConfigurationError(
+                    detail=f"Output parent '{ancestor}' is not a directory.",
+                    next_action="fix_input",
+                )
+            break
+
+
+def _check_output_target(target: Path, *, output_root: Path | None = None) -> None:
+    if output_root is not None:
+        base = output_root.resolve()
+        resolved = target.resolve()
+        if not resolved.is_relative_to(base) or resolved == base:
+            from gflow_cli.errors import ConfigurationError  # noqa: PLC0415
+
+            raise ConfigurationError(
+                detail=f"Output '{target}' resolves outside the configured output directory.",
+                next_action="fix_input",
+            )
+    if target.is_dir():
+        from gflow_cli.errors import ConfigurationError  # noqa: PLC0415
+
+        raise ConfigurationError(
+            detail=f"Output '{target}' is a directory, not a file.",
+            next_action="fix_input",
+        )
+    _check_output_ancestors(target.parent)
+
+
+def validate_numbered_output_files(
+    output_file: Path, count: int, *, output_root: Path | None = None
+) -> None:
+    """Reject directory targets, unusable parents, and root escapes for numbered ``--out-file``."""
+    for i in range(1, count + 1):
+        _check_output_target(numbered_path(output_file, i), output_root=output_root)
+
+
+def validate_output_target(
+    output_file: Path, count: int, *, output_root: Path | None = None
+) -> None:
+    """Validate single or numbered ``--out-file`` destination(s) before submit."""
+    if count > 1:
+        validate_numbered_output_files(output_file, count, output_root=output_root)
+    else:
+        _check_output_target(output_file, output_root=output_root)
+
+
+def _post_submit_delivery_error(item: Any, exc: Exception) -> Exception:
+    from gflow_cli.errors import ConfigurationError  # noqa: PLC0415
+
+    local_p = getattr(item, "local_path", None)
+    media_id = getattr(getattr(item, "status", None), "media_id", None)
+    kept = f" (file kept at {local_p})" if local_p is not None else ""
+    detail = getattr(exc, "detail", str(exc))
+    err = ConfigurationError(
+        detail=f"{detail}{kept}",
+        charged="yes",
+        next_action="reconcile",
+        retryable=False,
+    )
+    if media_id:
+        err.completed_media_ids = [str(media_id)]
+    return err
+
+
+def relocate_video(item: Any, target: Path, *, output_root: Path | None = None) -> Any:
     """Move ``item.local_path`` to ``target``; ``item`` unchanged when there is no file."""
+    from gflow_cli.errors import ConfigurationError  # noqa: PLC0415
+
+    try:
+        _check_output_target(target, output_root=output_root)
+    except ConfigurationError as exc:
+        if getattr(getattr(item, "status", None), "media_id", None):
+            raise _post_submit_delivery_error(item, exc) from exc
+        raise
     local_p = cast("Path | None", getattr(item, "local_path", None))
     if local_p is None or not local_p.exists():
         return item
@@ -514,21 +599,109 @@ def relocate_video(item: Any, target: Path) -> Any:
     return item
 
 
-def relocate_video_output(result: Any, output_file: Path | None) -> Any:
+def relocate_video_output(
+    result: Any, output_file: Path | None, *, output_root: Path | None = None
+) -> Any:
     """Apply ``--out-file`` to one result or a list: one file keeps PATH, several are numbered."""
     if output_file is None:
         return result
-    output_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        if not isinstance(result, (list, tuple)) and getattr(
+            getattr(result, "status", None), "media_id", None
+        ):
+            raise _post_submit_delivery_error(result, exc) from exc
+        raise
     if isinstance(result, (list, tuple)):
         items = cast("tuple[Any, ...] | list[Any]", result)
         relocated: list[Any] = []
         is_single = len(items) == 1
         for i, item in enumerate(items, start=1):
             target = output_file if is_single else numbered_path(output_file, i)
-            relocated.append(relocate_video(item, target))
+            relocated.append(relocate_video(item, target, output_root=output_root))
         return relocated
 
-    return relocate_video(result, output_file)
+    return relocate_video(result, output_file, output_root=output_root)
+
+
+def _verify_staged_variant(item: Any) -> Any:
+    if not item.status.succeeded or getattr(item, "download_error", None) is not None:
+        return item
+    local_p = cast("Path | None", getattr(item, "local_path", None))
+    if local_p is not None and not local_p.exists():
+        return replace(
+            item,
+            local_path=None,
+            download_error=f"downloaded clip missing before relocation (expected {local_p})",
+        )
+    return item
+
+
+def _relocate_one_variant(
+    item: Any, index: int, output_file: Path, *, output_root: Path | None
+) -> Any:
+    from gflow_cli.errors import ConfigurationError  # noqa: PLC0415
+
+    checked = _verify_staged_variant(item)
+    if not checked.status.succeeded or getattr(checked, "download_error", None) is not None:
+        return checked
+    local_p = cast("Path | None", getattr(checked, "local_path", None))
+    if local_p is None:
+        return replace(
+            checked,
+            download_error="downloaded clip missing before relocation",
+        )
+    target = numbered_path(output_file, index)
+    try:
+        return relocate_video(checked, target, output_root=output_root)
+    except (OSError, ConfigurationError) as exc:
+        return replace(
+            checked,
+            download_error=f"failed to move clip to {target} (file kept at {local_p}): {exc}",
+        )
+
+
+def relocate_video_variants(
+    result: Any, output_file: Path | None, *, output_root: Path | None = None
+) -> Any:
+    """Apply ``--out-file`` across single- or multi-variant ``VideoResult``s (numbered)."""
+    variants = cast("tuple[Any, ...]", getattr(result, "variants", ()))
+    if not variants:
+        return relocate_video_output(result, output_file, output_root=output_root)
+    verified = tuple(_verify_staged_variant(item) for item in variants)
+    if output_file is not None:
+        try:
+            output_file.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            relocated = tuple(
+                replace(
+                    item,
+                    download_error=(
+                        f"failed to create output directory {output_file.parent} "
+                        f"(file kept at {item.local_path}): {exc}"
+                    ),
+                )
+                if item.status.succeeded and getattr(item, "download_error", None) is None
+                else item
+                for item in verified
+            )
+        else:
+            relocated = tuple(
+                _relocate_one_variant(item, i, output_file, output_root=output_root)
+                for i, item in enumerate(verified, start=1)
+            )
+    else:
+        relocated = verified
+    primary = next(
+        (
+            item
+            for item in relocated
+            if item.status.succeeded and getattr(item, "download_error", None) is None
+        ),
+        relocated[0],
+    )
+    return replace(primary, variants=relocated)
 
 
 def chain_clip_relocator(
