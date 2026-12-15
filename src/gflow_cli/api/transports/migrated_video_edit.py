@@ -34,6 +34,7 @@ from gflow_cli.api.transports._mc_common import (
     ASPECT_LIGATURE,
     COMPOSER,
     COMPOSER_CHIP_SELECTORS,
+    DIRECT_COMMAND_SUBMIT_RPC,
     IMAGE_STATUS_SUBMIT_RPC,
     IMAGE_SUBMIT_RPC,
     INGREDIENTS_LIGATURE,
@@ -47,6 +48,10 @@ from gflow_cli.api.transports._mc_common import (
     SubmitWatch,
     _model_picker_absent,
     _select_resolution,
+)
+from gflow_cli.api.transports._mc_direct_command import (
+    ensure_direct_command,
+    is_direct_command_surface,
 )
 from gflow_cli.api.transports._mc_multi_submit import finish_video_results
 from gflow_cli.api.transports._mc_page_guards import (
@@ -386,9 +391,12 @@ def edit_request_problem(  # noqa: PLR0913
     expected_reference_ids: tuple[str, ...] = (),
     expected_count: int = 1,
     clip_editor: bool = False,
+    allow_direct_command: bool = False,
 ) -> GFlowError | None:
     """Return a pre-submit refusal error if *body* does not match this V2V edit request."""
     route = f"batchexecute:{rpcid}"
+    if allow_direct_command and rpcid == DIRECT_COMMAND_SUBMIT_RPC:
+        return None
     if rpcid in _WRONG_SUBMIT_RPCS:
         return WireFormatError(
             detail=(
@@ -431,6 +439,7 @@ def batch_edit_request_problem(  # noqa: PLR0913
     expected_reference_ids: tuple[str, ...] = (),
     expected_count: int = 1,
     clip_editor: bool = False,
+    allow_direct_command: bool = False,
 ) -> GFlowError | None:
     """Check every RPC frame in a (possibly batched) ``batchexecute`` request."""
     for rpcid in batch_rpcids(rpcids, body):
@@ -444,6 +453,7 @@ def batch_edit_request_problem(  # noqa: PLR0913
             expected_reference_ids=expected_reference_ids,
             expected_count=expected_count,
             clip_editor=clip_editor,
+            allow_direct_command=allow_direct_command,
         )
         if verdict is not None:
             return verdict
@@ -702,10 +712,12 @@ async def _apply_main_edit_settings(
     goes on. Every other failure still stops the run: the same drift before attaching, a picker that
     is present but hidden or misbehaving, and any other refusal.
     """
+    direct_chip = await ensure_direct_command(page, "videocam")
     pane = await composer._open_pane(page)
     try:
-        await composer._select(page, pane, axis="mode", lig="videocam")
-        await composer._select(page, pane, axis="submode", lig=INGREDIENTS_LIGATURE)
+        if not direct_chip:
+            await composer._select(page, pane, axis="mode", lig="videocam")
+            await composer._select(page, pane, axis="submode", lig=INGREDIENTS_LIGATURE)
         try:
             await composer._select_model(page, pane, request.model)
         except UiSelectorDriftError:
@@ -970,6 +982,8 @@ def _edit_request_check(
     workflow_id: str,
     reference_ids: Any,
     clip_editor: bool,
+    *,
+    allow_direct_command: bool = False,
 ) -> Callable[[str, str], GFlowError | None]:
     """The wire check every ``jIps6`` submit of this edit must pass before Flow sees it."""
 
@@ -984,6 +998,7 @@ def _edit_request_check(
             expected_reference_ids=reference_ids,
             expected_count=request.count,
             clip_editor=clip_editor,
+            allow_direct_command=allow_direct_command,
         )
 
     return check
@@ -1012,16 +1027,20 @@ async def _click_and_observe(  # noqa: PLR0913
     adopt: dict[str, Any],
     project_id: str,
     clip_editor: bool,
+    direct_command: bool = False,
     poll_timeout_s: float,
     on_started: VideoStartedCallback,
     before_click: Callable[[], None] | None,
 ) -> list[Any]:
     """Click submit once and return one record per clip."""
+    submit_rpcs: tuple[str, ...] = (
+        (EDIT_SUBMIT_RPC, DIRECT_COMMAND_SUBMIT_RPC) if direct_command else (EDIT_SUBMIT_RPC,)
+    )
     shared: dict[str, Any] = {
         "poll_timeout_s": poll_timeout_s,
         "on_started": on_started,
         "project_id": project_id,
-        "submit_rpcs": (EDIT_SUBMIT_RPC,),
+        "submit_rpcs": submit_rpcs,
         "submit_selector": CLIP_EDITOR_SUBMIT if clip_editor else None,
         "request_check": check,
         **adopt,
@@ -1053,6 +1072,7 @@ async def _submit_edit_and_finish(  # noqa: PLR0913
     watch: SubmitWatch | None = None,
 ) -> VideoResult:
     workflow_id, reference_ids, quoted_credits = prepared
+    direct_command = (not clip_editor) and await is_direct_command_surface(page)
     started_ids: list[str] = []
     note_started = _noting_started(started_ids, on_started=on_started, on_checkpoint=on_checkpoint)
     if on_checkpoint is not None:
@@ -1066,10 +1086,17 @@ async def _submit_edit_and_finish(  # noqa: PLR0913
                 composer,
                 page,
                 request,
-                check=_edit_request_check(request, workflow_id, reference_ids, clip_editor),
+                check=_edit_request_check(
+                    request,
+                    workflow_id,
+                    reference_ids,
+                    clip_editor,
+                    allow_direct_command=direct_command,
+                ),
                 adopt=_lost_reply_keys(request, workflow_id, reference_ids, clip_editor),
                 project_id=project_id,
                 clip_editor=clip_editor,
+                direct_command=direct_command,
                 poll_timeout_s=poll_timeout_s,
                 on_started=note_started,
                 before_click=watch.close if watch is not None else None,

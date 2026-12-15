@@ -20,6 +20,7 @@ from gflow_cli.api.transports import _mc_submit_observe as _obs
 from gflow_cli.api.transports._mc_clip_by_prompt import _ClipByPrompt
 from gflow_cli.api.transports._mc_common import (
     BATCHEXECUTE_GLOB,
+    DIRECT_COMMAND_SUBMIT_RPC,
     LISTING_RPC,
     MIGRATED_PROJECT_URL,
     MODEL_KEY,
@@ -634,6 +635,8 @@ class VideoSubmitSession:
     def _check_one_submit(self, submits: Sequence[str], body: str) -> tuple[str | None, str | None]:
         """A multi-clip run lets one submit out, carrying every clip (#1948)."""
         if not submits or not self.cfg.multi or self.cfg.entry_counter is None:
+            return None, None
+        if all(rpc == DIRECT_COMMAND_SUBMIT_RPC for rpc in submits):
             return None, None
         n = self.cfg.entry_counter(submits, body)
         if n != self.cfg.expected_count:

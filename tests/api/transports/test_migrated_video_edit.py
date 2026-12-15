@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
+from gflow_cli.api.transports import _mc_direct_command as dc_mod
 from gflow_cli.api.transports import _mc_multi_submit as multi_mod
 from gflow_cli.api.transports import _mc_submit_observe as obs_mod
 from gflow_cli.api.transports import migrated_video_edit as edit_mod
@@ -112,7 +113,12 @@ class _Page:
         self.routes.remove(handler)
 
     def locator(self, sel: str) -> _Loc:
-        return _Loc(0 if sel == edit_mod.CHIP_CONTAINER_SELECTOR else 1)
+        empty = (
+            edit_mod.CHIP_CONTAINER_SELECTOR,
+            dc_mod.DIRECT_COMMAND_CHIP,
+            dc_mod.DIRECT_COMMAND_ANCHOR,
+        )
+        return _Loc(0 if sel in empty else 1)
 
     async def wait_for_timeout(self, _ms: int) -> None:
         return None
@@ -2530,7 +2536,12 @@ async def test_a_local_edit_without_references_is_followed_by_its_uploaded_sourc
 ) -> None:
     class _NoRefPage(_Page):
         def locator(self, sel: str) -> _Loc:
-            empty = (edit_mod.CHIP_CONTAINER_SELECTOR, edit_mod.MAIN_MENTION_CHIP_SELECTOR)
+            empty = (
+                edit_mod.CHIP_CONTAINER_SELECTOR,
+                edit_mod.MAIN_MENTION_CHIP_SELECTOR,
+                dc_mod.DIRECT_COMMAND_CHIP,
+                dc_mod.DIRECT_COMMAND_ANCHOR,
+            )
             return _Loc(0 if sel in empty else 1)
 
     await _run(EditVideoRequest(prompt="g", source_video=files["clip"]), _NoRefPage())
@@ -2680,3 +2691,169 @@ def test_a_record_never_counts_as_carrying_itself() -> None:
     found = generation_records_carrying("Zzl0ze", [source, edit], (source[0],))
 
     assert [r.workflow_id for r in found] == [edit[0]]
+
+
+# --- 2026-12-15 agent-centric direct-command video edit (#2109) --------------------
+
+
+class _DirectCommandPage(_Page):
+    def locator(self, sel: str) -> _Loc:
+        if sel in (dc_mod.DIRECT_COMMAND_CHIP, dc_mod.DIRECT_COMMAND_ANCHOR):
+            return _Loc(1)
+        return super().locator(sel)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct_chip", [True, False])
+async def test_apply_main_edit_settings_handles_direct_command_pane(
+    direct_chip: bool,
+    files: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(edit_mod, "ensure_direct_command", AsyncMock(return_value=direct_chip))
+    monkeypatch.setattr(edit_mod, "_select_resolution", AsyncMock())
+    monkeypatch.setattr(edit_mod, "_stable_quote", AsyncMock(return_value=9))
+    pane = _settings_pane(picker_buttons=1)
+    fake = _settings_composer(pane, None)
+    page = MagicMock()
+
+    quoted = await edit_mod._apply_main_edit_settings(
+        fake, page, replace(_local_request(files), count=4), quote=True
+    )
+
+    assert quoted == 9
+    edit_mod.ensure_direct_command.assert_awaited_once_with(page, "videocam")  # type: ignore[attr-defined]
+    axes = [c.kwargs["axis"] for c in fake._select.await_args_list]
+    assert axes == (["aspect", "count"] if direct_chip else ["mode", "submode", "aspect", "count"])
+    fake._select_model.assert_awaited_once_with(page, pane, VideoModel.OMNI_1_2_FLASH)
+    edit_mod._select_resolution.assert_awaited_once_with(page, pane, "720p")  # type: ignore[attr-defined]
+    assert fake._select.await_args_list[-1].kwargs == {"axis": "count", "text": "x4"}
+    fake._close_pane.assert_awaited_once_with(page, strict=True)
+
+
+def test_edit_request_problem_direct_command_accepts_bokto_only_when_allowed() -> None:
+    bokto_body = _freq("bOKtO", [])
+    assert isinstance(
+        edit_mod.edit_request_problem("bOKtO", bokto_body, workflow_id=_WF),
+        WireFormatError,
+    )
+    assert (
+        edit_mod.edit_request_problem(
+            "bOKtO", bokto_body, workflow_id=_WF, allow_direct_command=True
+        )
+        is None
+    )
+    assert (
+        edit_mod.batch_edit_request_problem(
+            ["bOKtO"], bokto_body, workflow_id=_WF, allow_direct_command=True
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "rpcid", ["ogiZ0b", "Z9cAtf", "fZytfe", "YhhmEf", "eb1hJf", "MZZa6b", "nprQif"]
+)
+def test_edit_request_problem_still_refuses_wrong_rpcs_under_direct_command(rpcid: str) -> None:
+    err = edit_mod.edit_request_problem(
+        rpcid, _freq(rpcid, []), workflow_id=_WF, allow_direct_command=True
+    )
+    assert isinstance(err, WireFormatError), rpcid
+
+
+def test_edit_request_problem_still_validates_jips6_under_direct_command() -> None:
+    err = edit_mod.edit_request_problem(
+        "jIps6",
+        _edit_body(),
+        workflow_id=_MID,
+        allow_direct_command=True,
+    )
+    assert isinstance(err, WireFormatError)
+    assert "targeted workflow" in err.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct", [True, False])
+async def test_submit_edit_wires_direct_command_rpcs_only_on_direct_surface(
+    direct: bool, files: dict[str, Path], composer: MagicMock
+) -> None:
+    composer.submit_and_observe_many = AsyncMock(return_value=[_done_record()] * 4)
+    page: _Page = _DirectCommandPage() if direct else _Page()
+
+    await _run(
+        EditVideoRequest(
+            prompt="g",
+            source_video=files["clip"],
+            reference_images=(files["ref"],),
+            count=4,
+        ),
+        page=page,
+    )
+
+    kwargs = composer.submit_and_observe_many.await_args.kwargs
+    expected_rpcs = ("jIps6", "bOKtO") if direct else ("jIps6",)
+    assert kwargs["submit_rpcs"] == expected_rpcs
+    check = kwargs["request_check"]
+    if direct:
+        assert check("bOKtO", _freq("bOKtO", [])) is None
+    else:
+        assert isinstance(check("bOKtO", _freq("bOKtO", [])), WireFormatError)
+    assert kwargs["entry_counter"] is edit_mod.edit_request_entry_count
+
+
+@pytest.mark.asyncio
+async def test_multi_submit_allows_per_variant_bokto_fetches_and_settles_via_ifxmud(
+    monkeypatch: pytest.MonkeyPatch, files: dict[str, Path]
+) -> None:
+    monkeypatch.setattr(multi_mod, "_PARTIAL_SUBMIT_GRACE_S", 0.03)
+    page = _SubmitPage()
+    composer_mock = MagicMock()
+    composer_mock._await_submit_enabled = AsyncMock()
+    composer_mock._read_listing = AsyncMock(return_value=[])
+    req_check = edit_mod._edit_request_check(
+        EditVideoRequest(
+            prompt="g",
+            source_video=files["clip"],
+            reference_images=(files["ref"],),
+            count=4,
+        ),
+        _WF,
+        (_REF1,),
+        clip_editor=False,
+        allow_direct_command=True,
+    )
+    routes: list[Any] = []
+    running = [_wire_record(i, status=STATUS_RUNNING, carry_ref=_WF) for i in range(1, 5)]
+    done = [_wire_record(i, status=3, url=f"https://x/{i}.mp4", carry_ref=_WF) for i in range(1, 5)]
+
+    async def fake_click(*_a: Any, **_kw: Any) -> None:
+        async def drive() -> None:
+            for rec in running:
+                req = _FakeReq("bOKtO", _freq("bOKtO", []))
+                routes.append(await page.emit_request(req))
+                await page.emit_response(_FakeResp("bOKtO", _reply("bOKtO", [rec]), req=req))
+            retry_req = _FakeReq("bOKtO", _freq("bOKtO", []))
+            routes.append(await page.emit_request(retry_req))
+            await page.emit_response(
+                _FakeResp("bOKtO", _reply("bOKtO", [running[0]]), req=retry_req)
+            )
+            await page.emit_response(_FakeResp("iFxMud", _reply("iFxMud", [done])))
+
+        asyncio.create_task(drive())
+
+    composer_mock._click = AsyncMock(side_effect=fake_click)
+    recs = await _observe_many(
+        composer_mock,
+        page,  # type: ignore[arg-type]
+        expected_count=4,
+        poll_timeout_s=2.0,
+        on_started=None,
+        project_id=_PID,
+        submit_rpcs=("jIps6", "bOKtO"),
+        entry_counter=edit_mod.edit_request_entry_count,
+        request_check=req_check,
+        adopt_ids=(_WF,),
+    )
+    assert len(routes) == 5
+    assert all(not r.aborted and r.fell_back for r in routes)
+    assert [r.video_url for r in recs] == [f"https://x/{i}.mp4" for i in range(1, 5)]
